@@ -43,3 +43,16 @@ def list_image_files_recursive(data_dir: str) -> List[str]:
         elif os.path.isdir(full_path):
             results.extend(list_image_files_recursive(full_path))
     return results
+
+
+def list_sdf_files_recursive(data_dir: str) -> List[str]:
+    """Recursively find all SDF files in a directory."""
+    results = []
+    for entry in sorted(os.listdir(data_dir)):
+        full_path = os.path.join(data_dir, entry)
+        ext = entry.split('.')[-1]
+        if "." in entry and ext.lower() in ["sdf", "mol", "mol2"]:
+            results.append(full_path)
+        elif os.path.isdir(full_path):
+            results.extend(list_sdf_files_recursive(full_path))
+    return results

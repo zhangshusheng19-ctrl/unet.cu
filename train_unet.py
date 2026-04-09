@@ -6,7 +6,6 @@ import datetime
 import math
 import argparse
 import os
-from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 import torch
 import torch.nn as nn
@@ -15,7 +14,7 @@ from torch.optim import AdamW
 import torch._inductor.config as config
 import numpy as np
 
-from utils import add_dict_to_argparser, list_image_files_recursive, write
+from utils import add_dict_to_argparser, list_sdf_files_recursive, write
 
 
 torch.manual_seed(0)
@@ -36,28 +35,37 @@ class TimestepBlock(nn.Module):
         """
 
 class Upsample(nn.Module):
-    def __init__(self, channels):
+    def __init__(self, channels, dims=3):
         super().__init__()
         self.channels = channels
+        self.dims = dims
     
     def forward(self, x):
         x = F.interpolate(x, scale_factor=2, mode="nearest")
         return x
 
 class Downsample(nn.Module):
-    def __init__(self, channels):
+    def __init__(self, channels, dims=3):
         super().__init__()
         self.channels = channels
-        self.op = nn.AvgPool2d(2, 2)
+        self.dims = dims
+        if dims == 3:
+            self.op = nn.AvgPool3d(2, 2)
+        else:
+            self.op = nn.AvgPool2d(2, 2)
     
     def forward(self, x):
         x = self.op(x)
         return x
         
+# 3D versions for explicit naming
+Upsample3D = Upsample
+Downsample3D = Downsample
 
-class ResBlock(TimestepBlock):
+class ResBlock3D(TimestepBlock):
     """
-    A residual block that can optionally change the number of channels.
+    A 3D residual block that can optionally change the number of channels.
+    Can also be used for 2D by setting dims=2.
 
     :param channels: the number of input channels.
     :param emb_channels: the number of timestep embedding channels.
@@ -65,6 +73,7 @@ class ResBlock(TimestepBlock):
     :param out_channels: if specified, the number of out channels.
     :param up: if True, use this block for upsampling.
     :param down: if True, use this block for downsampling.
+    :param dims: dimension (2 or 3)
     """
 
     def __init__(
@@ -75,26 +84,31 @@ class ResBlock(TimestepBlock):
         use_scale_shift_norm=False,
         up=False,
         down=False,
+        dims=3,
     ):
         super().__init__()
         self.channels = channels
         self.emb_channels = emb_channels
         self.out_channels = out_channels or channels
         self.use_scale_shift_norm = use_scale_shift_norm
+        self.dims = dims
 
         # make in_layers explicit for manual saving
         self.gn1 = nn.GroupNorm(32, channels)
         self.silu1 = nn.SiLU()
-        self.cv3_1 = nn.Conv2d(channels, self.out_channels, 3, padding=1)
+        if dims == 3:
+            self.cv3_1 = nn.Conv3d(channels, self.out_channels, 3, padding=1)
+        else:
+            self.cv3_1 = nn.Conv2d(channels, self.out_channels, 3, padding=1)
 
         self.updown = up or down
 
         if up:
-            self.h_upd = Upsample(channels)
-            self.x_upd = Upsample(channels)
+            self.h_upd = Upsample(channels, dims=dims)
+            self.x_upd = Upsample(channels, dims=dims)
         elif down:
-            self.h_upd = Downsample(channels)
-            self.x_upd = Downsample(channels)
+            self.h_upd = Downsample(channels, dims=dims)
+            self.x_upd = Downsample(channels, dims=dims)
         else:
             self.h_upd = self.x_upd = nn.Identity()
 
@@ -109,13 +123,19 @@ class ResBlock(TimestepBlock):
         # make out_layers explicit
         self.gn2 = nn.GroupNorm(32, self.out_channels)
         self.silu2 = nn.SiLU()
-        self.cv3_2 = nn.Conv2d(self.out_channels, self.out_channels, 3, padding=1)
+        if dims == 3:
+            self.cv3_2 = nn.Conv3d(self.out_channels, self.out_channels, 3, padding=1)
+        else:
+            self.cv3_2 = nn.Conv2d(self.out_channels, self.out_channels, 3, padding=1)
 
         # get rid of the use_conv option that was never used in the original model
         if self.out_channels == channels:
             self.skip_connection = nn.Identity()
         else:
-            self.skip_connection = nn.Conv2d(channels, self.out_channels, 1)
+            if dims == 3:
+                self.skip_connection = nn.Conv3d(channels, self.out_channels, 1)
+            else:
+                self.skip_connection = nn.Conv2d(channels, self.out_channels, 1)
 
     def forward(self, x, emb, debug=False):
         """
@@ -155,6 +175,13 @@ class ResBlock(TimestepBlock):
             h = self.cv3_2(h)
 
         return self.skip_connection(x) + h
+
+
+class ResBlock(ResBlock3D):
+    """Alias for backwards compatibility - defaults to 2D"""
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault('dims', 2)
+        super().__init__(*args, **kwargs)
 
 class QKVAttention(nn.Module):
     """
@@ -292,6 +319,7 @@ class UNetModel(nn.Module):
         num_heads_upsample=-1,
         use_scale_shift_norm=False,
         resblock_updown=False,
+        dims=3,  # Default to 3D for molecular generation
     ):
         super().__init__()
 
@@ -308,6 +336,7 @@ class UNetModel(nn.Module):
         self.num_heads = num_heads
         self.num_head_channels = num_head_channels
         self.num_heads_upsample = num_heads_upsample
+        self.dims = dims
 
         time_embed_dim = model_channels * 4
         # time step embedding
@@ -321,20 +350,26 @@ class UNetModel(nn.Module):
             self.label_emb = nn.Embedding(num_classes, time_embed_dim)
 
         ch = input_ch = int(channel_mult[0] * model_channels)
-        self.input_blocks = nn.ModuleList(
-            [TimestepEmbedSequential(nn.Conv2d(in_channels, ch, 3, padding=1))]
-        )
+        if dims == 3:
+            self.input_blocks = nn.ModuleList(
+                [TimestepEmbedSequential(nn.Conv3d(in_channels, ch, 3, padding=1))]
+            )
+        else:
+            self.input_blocks = nn.ModuleList(
+                [TimestepEmbedSequential(nn.Conv2d(in_channels, ch, 3, padding=1))]
+            )
         self._feature_size = ch
         input_block_chans = [ch]
         ds = 1
         for level, mult in enumerate(channel_mult):
             for _ in range(num_res_blocks):
                 layers = [
-                    ResBlock(
+                    ResBlock3D(
                         ch,
                         time_embed_dim,
                         out_channels=int(mult * model_channels),
                         use_scale_shift_norm=use_scale_shift_norm,
+                        dims=dims,
                     )
                 ]
                 ch = int(mult * model_channels)
@@ -353,15 +388,16 @@ class UNetModel(nn.Module):
                 out_ch = ch
                 self.input_blocks.append(
                     TimestepEmbedSequential(
-                        ResBlock(
+                        ResBlock3D(
                             ch,
                             time_embed_dim,
                             out_channels=out_ch,
                             use_scale_shift_norm=use_scale_shift_norm,
                             down=True,
+                            dims=dims,
                         )
                         if resblock_updown
-                        else Downsample(ch)
+                        else Downsample3D(ch, dims=dims)
                     )
                 )
                 ch = out_ch
@@ -370,20 +406,22 @@ class UNetModel(nn.Module):
                 self._feature_size += ch
 
         self.middle_block = TimestepEmbedSequential(
-            ResBlock(
+            ResBlock3D(
                 ch,
                 time_embed_dim,
                 use_scale_shift_norm=use_scale_shift_norm,
+                dims=dims,
             ),
             AttentionBlock(
                 ch,
                 NH=num_heads,
                 HS=num_head_channels,
             ),
-            ResBlock(
+            ResBlock3D(
                 ch,
                 time_embed_dim,
                 use_scale_shift_norm=use_scale_shift_norm,
+                dims=dims,
             ),
         )
         self._feature_size += ch
@@ -393,11 +431,12 @@ class UNetModel(nn.Module):
             for i in range(num_res_blocks + 1):
                 ich = input_block_chans.pop()
                 layers = [
-                    ResBlock(
+                    ResBlock3D(
                         ch + ich,
                         time_embed_dim,
                         out_channels=int(model_channels * mult),
                         use_scale_shift_norm=use_scale_shift_norm,
+                        dims=dims,
                     )
                 ]
                 ch = int(model_channels * mult)
@@ -412,25 +451,33 @@ class UNetModel(nn.Module):
                 if level and i == num_res_blocks:
                     out_ch = ch
                     layers.append(
-                        ResBlock(
+                        ResBlock3D(
                             ch,
                             time_embed_dim,
                             out_channels=out_ch,
                             use_scale_shift_norm=use_scale_shift_norm,
                             up=True,
+                            dims=dims,
                         )
                         if resblock_updown
-                        else Upsample(ch)
+                        else Upsample3D(ch, dims=dims)
                     )
                     ds //= 2
                 self.output_blocks.append(TimestepEmbedSequential(*layers))
                 self._feature_size += ch
 
-        self.out = nn.Sequential(
-            nn.GroupNorm(32, ch),
-            nn.SiLU(),
-            nn.Conv2d(input_ch, out_channels, 3, padding=1)
-        )
+        if dims == 3:
+            self.out = nn.Sequential(
+                nn.GroupNorm(32, ch),
+                nn.SiLU(),
+                nn.Conv3d(input_ch, out_channels, 3, padding=1)
+            )
+        else:
+            self.out = nn.Sequential(
+                nn.GroupNorm(32, ch),
+                nn.SiLU(),
+                nn.Conv2d(input_ch, out_channels, 3, padding=1)
+            )
 
     def forward(self, x, timesteps, y=None):
         """
@@ -493,47 +540,132 @@ def load_data(
     class_cond=False,
     randomize=False,
 ):
-    all_img_files = list_image_files_recursive(data_dir)
+    all_sdf_files = list_sdf_files_recursive(data_dir)
     classes = None
     if class_cond:
-        class_names = [os.path.basename(path).split("_")[0] for path in all_img_files]
+        class_names = [os.path.basename(path).split("_")[0] for path in all_sdf_files]
         sorted_classes = {x: i for i, x in enumerate(sorted(set(class_names)))}
         classes = [sorted_classes[x] for x in class_names]
-    dataset = ImageDataset(all_img_files, classes, random_flip=randomize)
+    dataset = MoleculeDataset(all_sdf_files, classes, random_flip=randomize)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=randomize, num_workers=2, drop_last=True)
     while True:
         yield from loader
 
 
-class ImageDataset(Dataset):
+class MoleculeDataset(Dataset):
     def __init__(
         self,
-        image_paths: List[str],
+        sdf_paths: List[str],
         classes: Optional[List[str]] = None,
         random_flip = True,
     ):
-        self.image_paths = image_paths
+        self.sdf_paths = sdf_paths
         self.classes = classes
         self.random_flip = random_flip
     
     def __len__(self):
-        return len(self.image_paths)
+        return len(self.sdf_paths)
     
     def __getitem__(self, idx):
-        path = self.image_paths[idx]
-        pil_image = Image.open(path)
-        pil_image.load()
-        pil_image = pil_image.convert("RGB")
-        arr = np.array(pil_image)
-        if self.random_flip and np.random.rand() < 0.5:
-            arr = arr[:, ::-1]
+        path = self.sdf_paths[idx]
+        # Load molecule from SDF file using openbabel
+        try:
+            mols = list(pybel.readfile("sdf", path))
+            if len(mols) == 0:
+                # Return zeros if no molecule found
+                return torch.zeros((21, 32, 32, 32), dtype=torch.float32)
+            mol = mols[0]
             
-        arr = arr.astype(np.float32) / 127.5 - 1
-        arr = arr.transpose(2, 0, 1)
+            # Convert to voxel grid
+            voxel_grid = molecule_to_voxel_grid(mol)
+            
+            if self.random_flip and np.random.rand() < 0.5:
+                # Random flip along one axis
+                voxel_grid = voxel_grid[:, ::-1, :, :]
+            
+            return torch.from_numpy(voxel_grid)
+        except Exception as e:
+            print(f"Error loading {path}: {e}")
+            return torch.zeros((21, 32, 32, 32), dtype=torch.float32)
         
         if self.classes is not None:
-            return arr, np.array(self.classes[idx], dtype=np.int32)
-        return arr
+            return torch.from_numpy(voxel_grid), np.array(self.classes[idx], dtype=np.int32)
+        return torch.from_numpy(voxel_grid)
+
+
+# Import openbabel for molecule processing
+try:
+    from openbabel import pybel
+except ImportError:
+    pybel = None
+
+def molecule_to_voxel_grid(mol, grid_size=32, box_size=10.0, num_atom_types=20):
+    """
+    Convert a 3D molecule to a voxel grid representation.
+    
+    Args:
+        mol: pybel Molecule object with 3D coordinates
+        grid_size: size of the 3D grid (grid_size x grid_size x grid_size)
+        box_size: size of the bounding box in angstroms
+        num_atom_types: number of atom types to encode
+    
+    Returns:
+        voxel_grid: numpy array of shape (num_atom_types + 1, grid_size, grid_size, grid_size)
+                   Channel 0: density channel (sum of all atoms)
+                   Channels 1-num_atom_types: one-hot encoded atom types
+    """
+    # Initialize voxel grid
+    voxel_grid = np.zeros((num_atom_types + 1, grid_size, grid_size, grid_size), dtype=np.float32)
+    
+    # Get atomic coordinates
+    coords = []
+    atom_types = []
+    
+    for atom in mol.atoms:
+        if atom.coords is not None:
+            x, y, z = atom.coords
+            coords.append([x, y, z])
+            atom_types.append(atom.atomicnum)
+    
+    if len(coords) == 0:
+        return voxel_grid
+    
+    coords = np.array(coords)
+    
+    # Center the molecule
+    coords_centered = coords - coords.mean(axis=0)
+    
+    # Normalize to [-box_size/2, box_size/2]
+    coords_normalized = coords_centered / box_size * grid_size + grid_size / 2
+    
+    # Clip to grid bounds
+    coords_normalized = np.clip(coords_normalized, 0, grid_size - 1)
+    
+    # Populate voxel grid using Gaussian smearing
+    sigma = 1.0  # Gaussian width
+    for i, (coord, atom_type) in enumerate(zip(coords_normalized, atom_types)):
+        x, y, z = coord
+        
+        # Create a small Gaussian around each atom position
+        for dx in range(-3, 4):
+            for dy in range(-3, 4):
+                for dz in range(-3, 4):
+                    ix = int(x) + dx
+                    iy = int(y) + dy
+                    iz = int(z) + dz
+                    
+                    if 0 <= ix < grid_size and 0 <= iy < grid_size and 0 <= iz < grid_size:
+                        dist_sq = dx*dx + dy*dy + dz*dz
+                        gaussian = np.exp(-dist_sq / (2 * sigma * sigma))
+                        
+                        # Density channel
+                        voxel_grid[0, ix, iy, iz] += gaussian
+                        
+                        # Atom type channel (use atomic number as index, capped)
+                        type_idx = min(atom_type, num_atom_types)
+                        voxel_grid[type_idx, ix, iy, iz] += gaussian
+    
+    return voxel_grid
 
 # ------------------------------------------------------------
 # logger
@@ -670,25 +802,28 @@ def diffusion_defaults():
 
 def model_and_diffusion_defaults():
     """
-    Defaults for image training.
+    Defaults for 3D molecular generation training.
     """
     res = dict(
-        image_size=64,
+        image_size=32,  # 3D grid size
         num_channels=64,
         num_res_blocks=2,
         num_heads=4,
         num_heads_upsample=-1,
         num_head_channels=32,
-        num_classes=10,
+        num_classes=None,  # No class conditioning by default for molecules
         attention_resolutions="16,8",
         channel_mult="",
         dropout=0.0,
         class_cond=False,
         use_checkpoint=False,
         use_scale_shift_norm=False,
-        resblock_updown=False, # not supporting this option in cuda right now
+        resblock_updown=False,
         use_fp16=False,
         use_new_attention_order=False,
+        dims=3,  # 3D UNet
+        in_channels=21,  # 1 density + 20 atom types
+        out_channels=21,
     )
     res.update(diffusion_defaults())
     return res
@@ -744,6 +879,9 @@ def create_model(
     num_classes=None,
     use_scale_shift_norm=False,
     resblock_updown=False,
+    dims=3,  # Default to 3D for molecular generation
+    in_channels=21,  # 1 density + 20 atom types
+    out_channels=21,
     **kwargs,
 ):
     if channel_mult == "":
@@ -752,9 +890,9 @@ def create_model(
     for res in attention_resolutions.split(","):
         attention_ds.append(image_size // int(res))
     return UNetModel(
-        in_channels=3,
+        in_channels=in_channels,
         model_channels=num_channels,
-        out_channels=(3 if not learn_sigma else 6),
+        out_channels=out_channels,
         num_res_blocks=num_res_blocks,
         attention_resolutions=tuple(attention_ds),
         channel_mult=channel_mult,
@@ -763,6 +901,7 @@ def create_model(
         num_head_channels=num_head_channels,
         use_scale_shift_norm=use_scale_shift_norm,
         resblock_updown=resblock_updown,
+        dims=dims,
     )
 
 def save_model_params_to_bin(
